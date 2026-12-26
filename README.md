@@ -1,3 +1,15 @@
+<p align="center">
+  <img src=".github/mira.svg" alt="UnityPy 图标" width="144" />
+</p>
+
+<h1 align="center">UnityPy</h1>
+
+<p align="center">
+  用于读取、提取和编辑 Unity 资源的 Python 库，供《明日方舟》Mod 工具使用。
+</p>
+
+---
+
 # UnityPy
 
 [![Discord server invite](https://discordapp.com/api/guilds/603359898507673630/embed.png)](https://discord.gg/C6txv7M)
