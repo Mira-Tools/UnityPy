@@ -6,7 +6,6 @@ from io import BytesIO
 from threading import get_ident
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
-import astc_encoder
 import texture2ddecoder
 from PIL import Image
 
@@ -104,6 +103,8 @@ def compress_etcpak(data: bytes, width: int, height: int, target_texture_format:
 
 
 def compress_astc(data: bytes, width: int, height: int, target_texture_format: TextureFormat) -> bytes:
+    import astc_encoder
+
     astc_image = astc_encoder.ASTCImage(astc_encoder.ASTCType.U8, width, height, 1, data)
     block_size = TEXTURE_FORMAT_BLOCK_SIZE_TABLE[target_texture_format]
     assert block_size is not None, f"failed to get block size for {target_texture_format.name}"
@@ -360,6 +361,8 @@ def astc(image_data: bytes, width: int, height: int, block_size: tuple, hdr: boo
     blocks and returns magenta for blocks with HDR endpoint modes and white for HDR constant-colour blocks.
     HDR values are clamped to [0, 1] in the 8-bit image.
     """
+    import astc_encoder
+
     image = astc_encoder.ASTCImage(astc_encoder.ASTCType.U8, width, height, 1)
     texture_size = calculate_astc_compressed_size(width, height, block_size)
     if len(image_data) < texture_size:
@@ -374,6 +377,8 @@ def astc(image_data: bytes, width: int, height: int, block_size: tuple, hdr: boo
 
 @lru_cache(maxsize=128)
 def _get_astc_context(ident: int, block_size: tuple, hdr: bool = False):
+    import astc_encoder
+
     if hdr:
         # the unorm8 decode mode is only valid for the LDR profiles
         config = astc_encoder.ASTCConfig(astc_encoder.ASTCProfile.HDR, *block_size, block_z=1, quality=100)
