@@ -5,9 +5,6 @@ import re
 from typing import TYPE_CHECKING, BinaryIO, Callable, Dict, List, Optional, Union, cast
 from zipfile import ZipFile
 
-from fsspec import AbstractFileSystem
-from fsspec.implementations.local import LocalFileSystem
-
 from .enums import FileType
 from .files import BundleFile, File, ObjectReader, SerializedFile, WebFile
 from .helpers.ContainerHelper import ContainerHelper
@@ -20,6 +17,8 @@ from .helpers.ImportHelper import (
 from .streams import EndianBinaryReader
 
 if TYPE_CHECKING:
+    from fsspec import AbstractFileSystem
+
     from UnityPy.helpers.TypeTreeGenerator import TypeTreeGenerator
 
 reSplit = re.compile(r"(.*?([^\/\\]+?))\.split\d+")
@@ -34,17 +33,17 @@ class Environment:
     typetree_generator: Optional["TypeTreeGenerator"] = None
     _container_index_built: bool = False
 
-    def __init__(self, *args: FileSourceType, fs: Optional[AbstractFileSystem] = None, path: Optional[str] = None):
+    def __init__(self, *args: FileSourceType, fs: Optional["AbstractFileSystem"] = None, path: Optional[str] = None):
         self.files = {}
         self.cabs = {}
-        self.fs = fs or LocalFileSystem()
+        self._fs = fs
         self.local_files = []
         self.local_files_simple = []
         self._container_index_built = False
 
         if path is None:
             # if no path is given, use the current working directory
-            if isinstance(self.fs, LocalFileSystem):
+            if fs is None or type(fs).__name__ == "LocalFileSystem":
                 self.path = os.getcwd()
             else:
                 self.path = ""
@@ -71,6 +70,20 @@ class Environment:
 
         if len(self.files) == 1:
             self.file = list(self.files.values())[0]
+
+    @property
+    def fs(self) -> "AbstractFileSystem":
+        """The file system paths are opened with. fsspec brings asyncio along, so it is only
+        imported for an environment that opens a path: one made from bytes never does."""
+        if self._fs is None:
+            from fsspec.implementations.local import LocalFileSystem
+
+            self._fs = LocalFileSystem()
+        return self._fs
+
+    @fs.setter
+    def fs(self, value: "AbstractFileSystem") -> None:
+        self._fs = value
 
     def load_files(self, files: List[str]):
         """Loads all files (list) into the Environment and merges .split files for common usage."""

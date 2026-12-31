@@ -5,18 +5,21 @@ from functools import lru_cache
 from io import BytesIO
 from typing import TYPE_CHECKING, Dict, Optional, cast
 
-from tpk_ar import TpkFile, TpkTypeTreeBlob, TpkUnityClass, TpkUnityNode
-from tpk_ar import UnityVersion as TpkUnityVersion
-
 from . import TypeTreeHelper
+from .CommonString import COMMON_STRINGS
 from .UnityVersion import UnityVersion
 
 if TYPE_CHECKING:
+    from tpk_ar import TpkTypeTreeBlob, TpkUnityClass, TpkUnityNode
+    from tpk_ar import UnityVersion as TpkUnityVersion
+
     from .TypeTreeHelper import TypeTreeNode
 
 
 @lru_cache(maxsize=None)
 def get_typetree() -> TpkTypeTreeBlob:
+    from tpk_ar import TpkFile, TpkTypeTreeBlob
+
     package = "UnityPy.resources"
     resource = "lzma.tpk"
 
@@ -39,7 +42,7 @@ def get_typetree() -> TpkTypeTreeBlob:
 
 @lru_cache(maxsize=None)
 def get_typetree_node(class_id: int, version: UnityVersion):
-    tpk_version = cast(TpkUnityVersion, version)
+    tpk_version = cast("TpkUnityVersion", version)
     class_info = get_typetree().ClassInformation[class_id].getVersionedClass(tpk_version)
     if class_info is None:
         raise ValueError("Could not find class info for class id {}".format(class_id))
@@ -80,5 +83,11 @@ def generate_node(class_info: TpkUnityClass) -> "TypeTreeNode":
 
 @lru_cache(maxsize=None)
 def get_common_strings(version: Optional[UnityVersion] = None) -> Dict[int, str]:
-    tpk_version: TpkUnityVersion | None = cast(TpkUnityVersion, version) if version is not None else None
-    return get_typetree().CommonString.BuildMap(get_typetree().StringBuffer, tpk_version)
+    if version is None:
+        strings, offset = {}, 0
+        for string in COMMON_STRINGS:
+            strings[offset] = string
+            offset += len(string) + 1  # they are stored null-terminated
+        return strings
+    tree = get_typetree()
+    return tree.CommonString.BuildMap(tree.StringBuffer, cast("TpkUnityVersion", version))

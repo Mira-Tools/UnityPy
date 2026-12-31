@@ -20,7 +20,22 @@ def update_tpk():
     from UnityPy.tools.TpkClassGenerator import generate_classes
 
     generate_classes()
+
+    print("\tWriting the common strings...")
+    write_common_strings()
     print("\tDone.")
+
+
+def write_common_strings():
+    from UnityPy.helpers.Tpk import get_typetree
+
+    tree = get_typetree()
+    strings = [string for _, string in sorted(tree.CommonString.BuildMap(tree.StringBuffer, None).items())]
+    path = os.path.join(os.path.dirname(__file__), "..", "helpers", "CommonString.py")
+    with open(path, "rt", encoding="utf-8") as f:
+        head = f.read().split("COMMON_STRINGS")[0]
+    with open(path, "wt", encoding="utf-8") as f:
+        f.write(head + "COMMON_STRINGS = (\n" + "".join(f'    "{string}",\n' for string in strings) + ")\n")
 
 
 __all__ = ["update_tpk"]

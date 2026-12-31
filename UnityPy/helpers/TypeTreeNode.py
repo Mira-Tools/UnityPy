@@ -64,6 +64,7 @@ TYPETREENODE_KEYS = [
 ]
 
 SYSTEM_GLOBAL_LOCK = Lock()
+BLOB_CACHE: dict[tuple, TypeTreeNode] = {}
 NAME_PEEK_NODE_CACHE: dict[Tuple[str, str, int], Union[Tuple[TypeTreeNode, str], None]] = {}
 
 
@@ -120,8 +121,14 @@ class TypeTreeNode(TypeTreeNodeC):
         stringbuffer_size = reader.read_int()
 
         node_struct, keys = _get_blob_node_struct(reader.endian, version)
-        struct_data = reader.read(node_struct.size * node_count)
-        stringbuffer_reader = EndianBinaryReader(reader.read(stringbuffer_size), reader.endian)
+        struct_data = bytes(reader.read(node_struct.size * node_count))
+        strings = bytes(reader.read(stringbuffer_size))
+        # Files made by one version of Unity repeat the same trees, and nothing changes a tree.
+        key = (cls, reader.endian, version, struct_data, strings)
+        cached = BLOB_CACHE.get(key)
+        if cached is not None:
+            return cached
+        stringbuffer_reader = EndianBinaryReader(strings, reader.endian)
 
         CommonString = get_common_strings()
 
@@ -180,6 +187,9 @@ class TypeTreeNode(TypeTreeNodeC):
             parent.m_Children.append(node)
             prev = node
 
+        if len(BLOB_CACHE) >= 1024:
+            BLOB_CACHE.clear()
+        BLOB_CACHE[key] = fake_root.m_Children[0]
         return fake_root.m_Children[0]
 
     @classmethod

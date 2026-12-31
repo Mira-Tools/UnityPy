@@ -522,6 +522,7 @@ inline PyObject *parse_class(PyObject *kwargs, TypeTreeNodeObject *node, TypeTre
         clz = PyObject_GetAttr(config->classes, node->m_Type);
         if (clz == nullptr)
         {
+            PyErr_Clear(); // not a known class
             clz = PyObject_GetAttrString(config->classes, "UnknownObject");
             if (clz == nullptr)
             {
@@ -542,7 +543,11 @@ inline PyObject *parse_class(PyObject *kwargs, TypeTreeNodeObject *node, TypeTre
     // if __slots__ is defined, setattr for non-slots attributes will fail
     // so we can skip the extra field check
     slots = PyObject_GetAttrString(clz, "__slots__");
-    if (PyTuple_Check(slots) && PyTuple_Size(slots) > 0)
+    if (slots == nullptr)
+    {
+        PyErr_Clear();
+    }
+    else if (PyTuple_Check(slots) && PyTuple_Size(slots) > 0)
     {
         Py_XDECREF(slots);
         goto PARSE_CLASS_UNKNOWN;
@@ -565,6 +570,10 @@ inline PyObject *parse_class(PyObject *kwargs, TypeTreeNodeObject *node, TypeTre
             continue;
         }
         PyObject *extra_value = PyDict_GetItem(kwargs, child->_clean_name); // - borrowed ref +/- 0
+        if (extra_value == nullptr)
+        {
+            continue; // a registry that was already read is left out of kwargs
+        }
         PyDict_SetItem(extras, child->_clean_name, extra_value);            // +1
         PyDict_DelItem(kwargs, child->_clean_name);                         // -1
     }
@@ -1013,7 +1022,7 @@ PyObject *read_typetree(PyObject *self, PyObject *args, PyObject *kwargs)
         false,
     };
 
-    char endian;
+    int endian; // the format unit C stores an int
     bool swap;
 
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "y*OC|pOO", (char **)kwlist, &view, &node, &endian, &as_dict, &config.assetfile, &config.classes))
@@ -1090,20 +1099,46 @@ READ_TYPETREE_CLEANUP:
 }
 
 // TypeTreeNode impl
-static void TypeTreeNode_finalize(TypeTreeNodeObject *self)
+// The members are released in tp_clear and tp_dealloc, not in a finalizer: a heap type without a
+// tp_dealloc of its own gets subtype_dealloc, which also clears the T_OBJECT_EX members of every
+// base when a Python subclass is freed. Together with the finalizer each was released twice.
+static PyObject **node_fields(TypeTreeNodeObject *self)
 {
-    Py_XDECREF(self->m_Level);
-    Py_XDECREF(self->m_Type);
-    Py_XDECREF(self->m_Name);
-    Py_XDECREF(self->m_ByteSize);
-    Py_XDECREF(self->m_TypeFlags);
-    Py_XDECREF(self->m_Version);
-    Py_XDECREF(self->m_VariableCount);
-    Py_XDECREF(self->m_Index);
-    Py_XDECREF(self->m_MetaFlag);
-    Py_XDECREF(self->m_RefTypeHash);
-    Py_XDECREF(self->m_Children);
-    Py_XDECREF(self->_clean_name);
+    return &self->_clean_name;
+}
+
+static constexpr size_t NODE_FIELD_COUNT = 12;
+static_assert(offsetof(TypeTreeNodeObject, m_RefTypeHash) == offsetof(TypeTreeNodeObject, _clean_name) + (NODE_FIELD_COUNT - 1) * sizeof(PyObject *));
+
+static int TypeTreeNode_traverse(TypeTreeNodeObject *self, visitproc visit, void *arg)
+{
+#if PY_VERSION_HEX >= 0x03090000
+    Py_VISIT(Py_TYPE(self));
+#endif
+    // the only member that can be part of a cycle
+    Py_VISIT(self->m_Children);
+    return 0;
+}
+
+static int TypeTreeNode_clear(TypeTreeNodeObject *self)
+{
+    PyObject **fields = node_fields(self);
+    for (size_t i = 0; i < NODE_FIELD_COUNT; i++)
+    {
+        PyObject *old = fields[i];
+        fields[i] = nullptr;
+        Py_XDECREF(old);
+    }
+    return 0;
+}
+
+static void TypeTreeNode_dealloc(TypeTreeNodeObject *self)
+{
+    PyTypeObject *type = Py_TYPE(self);
+    PyObject_GC_UnTrack(self);
+    TypeTreeNode_clear(self);
+    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
+    Py_DECREF(type);
 }
 
 static const std::map<const char *, NodeDataType> typeToNodeDataType = {
@@ -1186,93 +1221,100 @@ static int TypeTreeNode_init(TypeTreeNodeObject *self, PyObject *args, PyObject 
         "_clean_name",
         nullptr};
 
-    // ensure all fields are set to 0
-    // in case init fails, so that dealloc doesn't segfault
-    self->m_Level = nullptr;
-    self->m_Type = nullptr;
-    self->m_Name = nullptr;
-    self->m_ByteSize = nullptr;
-    self->m_TypeFlags = nullptr;
-    self->m_Version = nullptr;
-    self->m_Children = nullptr;
-    self->m_VariableCount = nullptr;
-    self->m_Index = nullptr;
-    self->m_MetaFlag = nullptr;
-    self->m_RefTypeHash = nullptr;
-    self->_clean_name = nullptr;
-
+    // borrowed until everything is checked, so that a failure leaves nothing to release
+    PyObject *level = nullptr, *type = nullptr, *name = nullptr, *byte_size = nullptr, *version = nullptr;
+    PyObject *children = nullptr, *type_flags = nullptr, *variable_count = nullptr, *index = nullptr;
+    PyObject *meta_flag = nullptr, *ref_type_hash = nullptr, *cleaned = nullptr;
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O!O!O!O!O!|OOOOOOO", (char **)kwlist,
                                      // required fields
-                                     &PyLong_Type, &self->m_Level,
-                                     &PyUnicode_Type, &self->m_Type,
-                                     &PyUnicode_Type, &self->m_Name,
-                                     &PyLong_Type, &self->m_ByteSize,
-                                     &PyLong_Type, &self->m_Version,
+                                     &PyLong_Type, &level,
+                                     &PyUnicode_Type, &type,
+                                     &PyUnicode_Type, &name,
+                                     &PyLong_Type, &byte_size,
+                                     &PyLong_Type, &version,
                                      // optional fields
-                                     &self->m_Children,
-                                     &self->m_TypeFlags,
-                                     &self->m_VariableCount,
-                                     &self->m_Index,
-                                     &self->m_MetaFlag,
-                                     &self->m_RefTypeHash,
-                                     &self->_clean_name))
+                                     &children,
+                                     &type_flags,
+                                     &variable_count,
+                                     &index,
+                                     &meta_flag,
+                                     &ref_type_hash,
+                                     &cleaned))
     {
         return -1;
     }
 
-    // incref to keep values alive
-    Py_INCREF(self->m_Level);
-    Py_INCREF(self->m_Type);
-    Py_INCREF(self->m_Name);
-    Py_INCREF(self->m_ByteSize);
-    Py_INCREF(self->m_Version);
+    if (!is_null_none_or_type(children, &PyList_Type, "list", "m_Children") ||
+        !is_null_none_or_type(type_flags, &PyLong_Type, "int", "m_TypeFlags") ||
+        !is_null_none_or_type(variable_count, &PyLong_Type, "int", "m_VariableCount") ||
+        !is_null_none_or_type(index, &PyLong_Type, "int", "m_Index") ||
+        !is_null_none_or_type(meta_flag, &PyLong_Type, "int", "m_MetaFlag") ||
+        !is_null_none_or_type(ref_type_hash, &PyLong_Type, "int", "m_RefTypeHash"))
+        return -1;
 
-    // optional values - can still be nullptr
-    if (self->m_Children == nullptr || self->m_Children == Py_None)
+    // private fields required for fast access
+    NodeDataType data_type;
+    if (get_node_data_type(type, data_type))
     {
-        if (self->m_Children == Py_None)
+        return -1;
+    }
+    const bool align = meta_flag != nullptr && meta_flag != Py_None && (PyLong_AsLong(meta_flag) & 0x4000);
+
+    if (children == nullptr || children == Py_None)
+    {
+        children = PyList_New(0); // comes with strong ref
+        if (children == nullptr)
         {
-            // in older Python's Py_None is not immortal
-            Py_DECREF(self->m_Children);
+            return -1;
         }
-        self->m_Children = PyList_New(0);
     }
     else
     {
-        Py_INCREF(self->m_Children);
+        Py_INCREF(children);
     }
-
-    if (!is_null_none_or_type(self->m_TypeFlags, &PyLong_Type, "int", "m_TypeFlags") ||
-        !is_null_none_or_type(self->m_VariableCount, &PyLong_Type, "int", "m_VariableCount") ||
-        !is_null_none_or_type(self->m_Index, &PyLong_Type, "int", "m_Index") ||
-        !is_null_none_or_type(self->m_MetaFlag, &PyLong_Type, "int", "m_MetaFlag") ||
-        !is_null_none_or_type(self->m_RefTypeHash, &PyLong_Type, "int", "m_RefTypeHash"))
-        return -1;
-
-    set_none_if_null_n_incref(&self->m_TypeFlags);
-    set_none_if_null_n_incref(&self->m_VariableCount);
-    set_none_if_null_n_incref(&self->m_Index);
-    set_none_if_null_n_incref(&self->m_MetaFlag);
-    set_none_if_null_n_incref(&self->m_RefTypeHash);
-
-    // set private fields required for fast access
-    if (get_node_data_type(self->m_Type, self->_data_type)){
-        return -1;
-    }
-    self->_align = (self->m_MetaFlag != Py_None && PyLong_AsLong(self->m_MetaFlag) & 0x4000);
-
-    if (self->_clean_name == nullptr){
-        Py_ssize_t sname_size = 0;
-        const char* sname_c = PyUnicode_AsUTF8AndSize(self->m_Name, &sname_size);
-        if (sname_c == nullptr) {
+    if (cleaned == nullptr)
+    {
+        Py_ssize_t size = 0;
+        const char *text = PyUnicode_AsUTF8AndSize(name, &size);
+        if (text != nullptr)
+        {
+            const std::string value = clean_name(std::string(text, static_cast<std::size_t>(size)));
+            cleaned = PyUnicode_FromStringAndSize(value.data(), static_cast<Py_ssize_t>(value.size())); // comes with strong ref
+        }
+        if (cleaned == nullptr)
+        {
+            Py_DECREF(children);
             return -1;
         }
-        const std::string sname(sname_c, static_cast<std::size_t>(sname_size));
-        std::string sclean_name = clean_name(sname);
-        self->_clean_name = PyUnicode_FromString(sclean_name.c_str()); // comes with strong ref
-    } else {
-        Py_INCREF(self->_clean_name);
     }
+    else
+    {
+        Py_INCREF(cleaned);
+    }
+    for (PyObject *required : {level, type, name, byte_size, version})
+    {
+        Py_INCREF(required);
+    }
+    for (PyObject **optional : {&type_flags, &variable_count, &index, &meta_flag, &ref_type_hash})
+    {
+        set_none_if_null_n_incref(optional);
+    }
+
+    TypeTreeNode_clear(self); // __init__ may be called again
+    self->_data_type = data_type;
+    self->_align = align;
+    self->_clean_name = cleaned;
+    self->m_Children = children;
+    self->m_Name = name;
+    self->m_Type = type;
+    self->m_Level = level;
+    self->m_ByteSize = byte_size;
+    self->m_Version = version;
+    self->m_TypeFlags = type_flags;
+    self->m_VariableCount = variable_count;
+    self->m_Index = index;
+    self->m_MetaFlag = meta_flag;
+    self->m_RefTypeHash = ref_type_hash;
     return 0;
 }
 
@@ -1307,7 +1349,9 @@ static PyType_Slot TypeTreeNode_slots[] = {
     {Py_tp_new, (void*)PyType_GenericNew},
     {Py_tp_init, (void*)TypeTreeNode_init},
     {Py_tp_members, (void*)TypeTreeNode_members},
-    {Py_tp_finalize, (void*)TypeTreeNode_finalize},
+    {Py_tp_dealloc, (void*)TypeTreeNode_dealloc},
+    {Py_tp_traverse, (void*)TypeTreeNode_traverse},
+    {Py_tp_clear, (void*)TypeTreeNode_clear},
     {Py_tp_repr, (void*)TypeTreeNode_repr},
     {0, nullptr}
 };
@@ -1316,7 +1360,7 @@ static PyType_Spec TypeTreeNode_spec = {
     "TypeTreeHelper.TypeTreeNode",
     sizeof(TypeTreeNodeObject),
     0,
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
     TypeTreeNode_slots
 };
 
