@@ -123,9 +123,10 @@ class TypeTreeNode(TypeTreeNodeC):
         node_struct, keys = _get_blob_node_struct(reader.endian, version)
         struct_data = bytes(reader.read(node_struct.size * node_count))
         strings = bytes(reader.read(stringbuffer_size))
-        # Files made by one version of Unity repeat the same trees, and nothing changes a tree.
+        # Files made by one version of Unity repeat the same trees. Nothing changes a tree, except
+        # that newer files put the subtrees they share into it.
         key = (cls, reader.endian, version, struct_data, strings)
-        cached = BLOB_CACHE.get(key)
+        cached = BLOB_CACHE.get(key) if version < 23 else None
         if cached is not None:
             return cached
         stringbuffer_reader = EndianBinaryReader(strings, reader.endian)
@@ -189,7 +190,8 @@ class TypeTreeNode(TypeTreeNodeC):
 
         if len(BLOB_CACHE) >= 1024:
             BLOB_CACHE.clear()
-        BLOB_CACHE[key] = fake_root.m_Children[0]
+        if version < 23:
+            BLOB_CACHE[key] = fake_root.m_Children[0]
         return fake_root.m_Children[0]
 
     @classmethod
