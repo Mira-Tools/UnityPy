@@ -522,7 +522,7 @@ inline PyObject *parse_class(PyObject *kwargs, TypeTreeNodeObject *node, TypeTre
         clz = PyObject_GetAttr(config->classes, node->m_Type);
         if (clz == nullptr)
         {
-            PyErr_Clear(); // not a known class
+            PyErr_Clear();
             clz = PyObject_GetAttrString(config->classes, "UnknownObject");
             if (clz == nullptr)
             {
@@ -572,7 +572,8 @@ inline PyObject *parse_class(PyObject *kwargs, TypeTreeNodeObject *node, TypeTre
         PyObject *extra_value = PyDict_GetItem(kwargs, child->_clean_name); // - borrowed ref +/- 0
         if (extra_value == nullptr)
         {
-            continue; // a registry that was already read is left out of kwargs
+            // The field was skipped while reading (e.g. ManagedReferencesRegistry).
+            continue;
         }
         PyDict_SetItem(extras, child->_clean_name, extra_value);            // +1
         PyDict_DelItem(kwargs, child->_clean_name);                         // -1
@@ -726,6 +727,140 @@ TypeTreeNodeObject *get_ref_type_node(PyObject *ref_object, PyObject *assetsfile
 template <bool swap>
 PyObject *read_typetree_value_array(ReaderT *reader, TypeTreeNodeObject *node, TypeTreeReaderConfigT *config, uint32_t size);
 
+template <bool swap>
+PyObject *read_typetree_value(ReaderT *reader, TypeTreeNodeObject *node, TypeTreeReaderConfigT *config);
+
+// Object mode expects the same UnknownObject the generic class path produced
+static PyObject *wrap_registry_result(PyObject *value, TypeTreeNodeObject *node, TypeTreeReaderConfigT *config)
+{
+    if (config->as_dict)
+    {
+        return value;
+    }
+    PyObject *clz = PyObject_GetAttrString(config->classes, "UnknownObject");
+    if (clz == nullptr)
+    {
+        PyErr_SetString(PyExc_ValueError, "Failed to get UnknownObject class");
+        Py_DECREF(value);
+        return nullptr;
+    }
+    PyObject *args = PyTuple_Pack(1, (PyObject *)node);
+    PyObject *instance = PyObject_Call(clz, args, value);
+    Py_DECREF(clz);
+    Py_DECREF(args);
+    Py_DECREF(value);
+    return instance;
+}
+
+// #347: version 1 has no count, its objects are read until the Terminus type
+template <bool swap>
+PyObject *read_managed_references_registry(ReaderT *reader, TypeTreeNodeObject *node, TypeTreeReaderConfigT *config)
+{
+    TypeTreeNodeObject *version_node = (TypeTreeNodeObject *)PyList_GET_ITEM(node->m_Children, 0);
+    PyObject *version = read_typetree_value<swap>(reader, version_node, config);
+    if (version == nullptr)
+    {
+        return nullptr;
+    }
+    PyObject *value = PyDict_New();
+    PyDict_SetItem(value, config->as_dict ? version_node->m_Name : version_node->_clean_name, version);
+    if (PyLong_AsLong(version) != 1)
+    {
+        Py_DECREF(version);
+        for (int i = 1; i < PyList_GET_SIZE(node->m_Children); i++)
+        {
+            TypeTreeNodeObject *child = (TypeTreeNodeObject *)PyList_GET_ITEM(node->m_Children, i);
+            PyObject *child_value = read_typetree_value<swap>(reader, child, config);
+            if (child_value == nullptr)
+            {
+                Py_DECREF(value);
+                return nullptr;
+            }
+            PyDict_SetItem(value, config->as_dict ? child->m_Name : child->_clean_name, child_value);
+            Py_DECREF(child_value);
+        }
+        return wrap_registry_result(value, node, config);
+    }
+    Py_DECREF(version);
+
+    TypeTreeNodeObject *ref_object_node = (TypeTreeNodeObject *)PyList_GET_ITEM(node->m_Children, 1);
+    TypeTreeNodeObject *type_node = (TypeTreeNodeObject *)PyList_GET_ITEM(ref_object_node->m_Children, 0);
+    TypeTreeNodeObject *data_node = (TypeTreeNodeObject *)PyList_GET_ITEM(ref_object_node->m_Children, 1);
+    PyObject *references = PyList_New(0);
+    while (true)
+    {
+        PyObject *item = PyDict_New();
+        PyObject *type_value = read_typetree_value<swap>(reader, type_node, config);
+        if (type_value == nullptr)
+        {
+            Py_DECREF(item);
+            Py_DECREF(references);
+            Py_DECREF(value);
+            return nullptr;
+        }
+        PyDict_SetItem(item, type_node->m_Name, type_value);
+        PyObject *cls, *ns, *asm_;
+        if (PyDict_Check(type_value))
+        {
+            cls = PyDict_GetItemString(type_value, "class");
+            ns = PyDict_GetItemString(type_value, "ns");
+            asm_ = PyDict_GetItemString(type_value, "asm");
+            Py_XINCREF(cls);
+            Py_XINCREF(ns);
+            Py_XINCREF(asm_);
+        }
+        else
+        {
+            cls = PyObject_GetAttrString(type_value, "class");
+            ns = PyObject_GetAttrString(type_value, "ns");
+            asm_ = PyObject_GetAttrString(type_value, "asm");
+        }
+        Py_DECREF(type_value);
+        bool terminus = cls && ns && asm_ && PyUnicode_CompareWithASCIIString(cls, "Terminus") == 0 &&
+                        PyUnicode_CompareWithASCIIString(ns, "UnityEngine.DMAT") == 0 &&
+                        PyUnicode_CompareWithASCIIString(asm_, "FAKE_ASM") == 0;
+        Py_XDECREF(cls);
+        Py_XDECREF(ns);
+        Py_XDECREF(asm_);
+        if (terminus)
+        {
+            Py_DECREF(item);
+            break;
+        }
+        TypeTreeNodeObject *ref_node = get_ref_type_node(item, config->assetfile);
+        if (ref_node == nullptr)
+        {
+            Py_DECREF(item);
+            Py_DECREF(references);
+            Py_DECREF(value);
+            return nullptr;
+        }
+        if (ref_node != (TypeTreeNodeObject *)Py_None)
+        {
+            PyObject *data_value = read_typetree_value<swap>(reader, ref_node, config);
+            Py_DECREF(ref_node);
+            if (data_value == nullptr)
+            {
+                Py_DECREF(item);
+                Py_DECREF(references);
+                Py_DECREF(value);
+                return nullptr;
+            }
+            PyDict_SetItem(item, data_node->m_Name, data_value);
+            Py_DECREF(data_value);
+        }
+        else
+        {
+            Py_DECREF(ref_node);
+        }
+        PyList_Append(references, item);
+        Py_DECREF(item);
+    }
+    PyDict_SetItem(value, config->as_dict ? ref_object_node->m_Name : ref_object_node->_clean_name, references);
+    Py_DECREF(references);
+    return wrap_registry_result(value, node, config);
+}
+
 const NodeDataType SUPPORTED_VALUE_ARRAY_READ_TYPES[] = {
     NodeDataType::u8,
     NodeDataType::u16,
@@ -852,6 +987,9 @@ PyObject *read_typetree_value(ReaderT *reader, TypeTreeNodeObject *node, TypeTre
         }
         break;
     }
+    case NodeDataType::ManagedReferencesRegistry:
+        value = read_managed_references_registry<swap>(reader, node, config);
+        break;
     default:
         TypeTreeNodeObject *child = nullptr;
         if (PyList_Size(node->m_Children) > 0)
@@ -1099,46 +1237,20 @@ READ_TYPETREE_CLEANUP:
 }
 
 // TypeTreeNode impl
-// The members are released in tp_clear and tp_dealloc, not in a finalizer: a heap type without a
-// tp_dealloc of its own gets subtype_dealloc, which also clears the T_OBJECT_EX members of every
-// base when a Python subclass is freed. Together with the finalizer each was released twice.
-static PyObject **node_fields(TypeTreeNodeObject *self)
+static void TypeTreeNode_finalize(TypeTreeNodeObject *self)
 {
-    return &self->_clean_name;
-}
-
-static constexpr size_t NODE_FIELD_COUNT = 12;
-static_assert(offsetof(TypeTreeNodeObject, m_RefTypeHash) == offsetof(TypeTreeNodeObject, _clean_name) + (NODE_FIELD_COUNT - 1) * sizeof(PyObject *));
-
-static int TypeTreeNode_traverse(TypeTreeNodeObject *self, visitproc visit, void *arg)
-{
-#if PY_VERSION_HEX >= 0x03090000
-    Py_VISIT(Py_TYPE(self));
-#endif
-    // the only member that can be part of a cycle
-    Py_VISIT(self->m_Children);
-    return 0;
-}
-
-static int TypeTreeNode_clear(TypeTreeNodeObject *self)
-{
-    PyObject **fields = node_fields(self);
-    for (size_t i = 0; i < NODE_FIELD_COUNT; i++)
-    {
-        PyObject *old = fields[i];
-        fields[i] = nullptr;
-        Py_XDECREF(old);
-    }
-    return 0;
-}
-
-static void TypeTreeNode_dealloc(TypeTreeNodeObject *self)
-{
-    PyTypeObject *type = Py_TYPE(self);
-    PyObject_GC_UnTrack(self);
-    TypeTreeNode_clear(self);
-    ((freefunc)PyType_GetSlot(type, Py_tp_free))(self);
-    Py_DECREF(type);
+    Py_CLEAR(self->m_Level);
+    Py_CLEAR(self->m_Type);
+    Py_CLEAR(self->m_Name);
+    Py_CLEAR(self->m_ByteSize);
+    Py_CLEAR(self->m_TypeFlags);
+    Py_CLEAR(self->m_Version);
+    Py_CLEAR(self->m_VariableCount);
+    Py_CLEAR(self->m_Index);
+    Py_CLEAR(self->m_MetaFlag);
+    Py_CLEAR(self->m_RefTypeHash);
+    Py_CLEAR(self->m_Children);
+    Py_CLEAR(self->_clean_name);
 }
 
 static const std::map<const char *, NodeDataType> typeToNodeDataType = {
@@ -1300,7 +1412,7 @@ static int TypeTreeNode_init(TypeTreeNodeObject *self, PyObject *args, PyObject 
         set_none_if_null_n_incref(optional);
     }
 
-    TypeTreeNode_clear(self); // __init__ may be called again
+    TypeTreeNode_finalize(self); // __init__ may be called again
     self->_data_type = data_type;
     self->_align = align;
     self->_clean_name = cleaned;
@@ -1349,9 +1461,7 @@ static PyType_Slot TypeTreeNode_slots[] = {
     {Py_tp_new, (void*)PyType_GenericNew},
     {Py_tp_init, (void*)TypeTreeNode_init},
     {Py_tp_members, (void*)TypeTreeNode_members},
-    {Py_tp_dealloc, (void*)TypeTreeNode_dealloc},
-    {Py_tp_traverse, (void*)TypeTreeNode_traverse},
-    {Py_tp_clear, (void*)TypeTreeNode_clear},
+    {Py_tp_finalize, (void*)TypeTreeNode_finalize},
     {Py_tp_repr, (void*)TypeTreeNode_repr},
     {0, nullptr}
 };
@@ -1360,7 +1470,7 @@ static PyType_Spec TypeTreeNode_spec = {
     "TypeTreeHelper.TypeTreeNode",
     sizeof(TypeTreeNodeObject),
     0,
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
     TypeTreeNode_slots
 };
 

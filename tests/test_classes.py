@@ -1,4 +1,5 @@
 import gc
+import sys
 
 from UnityPy.classes import AABB, StreamingInfo, Texture2D
 from UnityPy.classes.math import Vector3f
@@ -45,3 +46,13 @@ def test_many_nodes_are_created_and_freed():
         assert root.m_Children[299].m_Name == "m_Field299"
         root.m_Children[0].m_Children.append(root)  # a cycle only the collector frees
     gc.collect()
+
+
+def test_a_node_that_cannot_be_created_releases_nothing_it_does_not_hold():
+    name = "".join(["m_", "Held"])
+    held = sys.getrefcount(name)
+    for _ in range(100):
+        raises(TypeError, lambda: TypeTreeNode(0, "int", name, 4, 1, [], "no number"))
+        raises(TypeError, lambda: TypeTreeNode(0, "int", name, "no number", 1))
+    gc.collect()
+    assert sys.getrefcount(name) == held
